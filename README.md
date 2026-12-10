@@ -24,6 +24,9 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli bench --items 600 --batches 12
 # 运行五态等价校验、规则切版回滚与迟到车位撤回重放
 PYTHONPATH=src python3 -m cocoon_reel_accum.cli fault-replay
 
+# 运行绪位治理对抗校验（拆分/乱序一致、分级抑制、抖动免误杀、极端与稳态）
+PYTHONPATH=src python3 -m cocoon_reel_accum.cli governance
+
 # 启动本地 HTTP 服务（默认监听 127.0.0.1:8000）
 PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 8000
 ```
@@ -34,7 +37,7 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 80
 
 1. `basin_batch_feed`：煮茧槽绪丝张力分片接入、因果时间窗水位截断、断绪/空槽填充掩码与规范排序键生成。
 2. `sericin_mask_norm`：丝胶溶失率与解舒张力大基准偏置中心化缩放、零方差/空桶保护以及缺失哨兵零贡献隔离。
-3. `slub_outlier_guard`：颣节与断丝脉冲离群检测、极端置信分防上下溢归一权重计算以及离群分片隔离。
+3. `slub_outlier_guard`：颣节与断丝脉冲离群检测、极端置信分防上下溢归一权重计算、离群分片隔离，以及跨批累计证据的绪位分级裁定（`clean/watch/degraded/quarantined`）与留据。
 4. `filature_shard_sum`：基于定点数高精度上下文（`decimal.Decimal`）的多车位分片归约、五态提交精确数值等价与迟到分片精确撤回。
 5. `denier_weight_step`：纤度偏差微批梯度累积、梯度范数裁剪、权重衰减更新以及规则代际切换隔离。
 6. `reel_epoch_ledger`：基于 SQLite WAL 模式的规则代际事件账本（`reel_epochs`、`basin_commits`、`retraction_log`），通过 `BEGIN IMMEDIATE` 乐观锁实现幂等提交、迟到分片撤回与代际回滚。
@@ -47,6 +50,7 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 80
 - **五态提交精确等价**：车位采样记录先生成规范确定性排序键，在 `filature_shard_sum` 内采用量化固定精度十进制累加器合并一阶与二阶中心矩，确保单条、微批、合批、乱序与多车位分片归约结果差值低于 `1e-12`。
 - **大基准偏置与掩码零污染**：煮茧张力与水温读数常带有 `1e6` 级传感偏置；归一化阶段以锚点移位差值计算方差并对零方差与空桶进行保护，所有空槽填充位、断绪记录及哨兵值均被严格掩码置零，不改变有效样本统计量。
 - **极端脉冲稳健加权**：颣节与落绪冲击产生的大幅置信得分采用平移最大值指数归一并施加下界保护，避免指数上溢或全零下溢。
+- **绪位治理与拆分无关**：车位级异常裁定只由跨批累计证据决定（逐条/微批/整批/乱序/分片一致），以 `watch/degraded/quarantined` 分级软抑制替代“一刀切”封禁；最低证据门槛避免抖动误杀，持续异常绪位按抑制系数缩放精确分位总计，不再满额拉偏全盆纤度；每次裁定均携带证据与阈值，可追溯留据。
 - **因果水位与代际账本**：超出当前水位线的未来时间戳样本在接入阶段即被拦截隔离；规则版本在 SQLite WAL 账本内经 `BEGIN IMMEDIATE` 事务受控推进，并向下游 4 个模块同步生效代际，代际回滚时自动清除陈旧累加状态并恢复锚定权重。
 
 ## HTTP 服务接口与二期演进预留
@@ -56,7 +60,7 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 80
 - `GET /healthz`：服务健康状态、当前生效规则代际与数据库就绪探活。
 - `GET /routes`：返回全部已注册 HTTP 路由与方法说明。
 - `POST /api/v1/reeling/ingest`：提交一批煮茧槽绪丝张力采样记录，执行掩码清洗、归一化、离群隔离、分片归约与梯度步进，并返回批次摘要与账本提交凭证。
-- `GET /api/v1/reeling/ledger`：查询当前规则代际、已提交分片数量、撤回记录数与最近批次摘要。
+- `GET /api/v1/reeling/ledger`：查询当前规则代际、已提交分片数量、撤回记录数、当前权重向量与各绪位裁定证据。
 - `GET /api/v1/reeling/reconcile`：按指定代际或默认当前代际执行分片累加和与账本事件重放核对，输出核对误差与一致性状态。
 - `POST /api/v1/reeling/epoch-rollback`：基于乐观锁校验执行规则代际回滚或迟到分片撤回，隔离陈旧累加器并返回回滚后的生效代际快照。
 

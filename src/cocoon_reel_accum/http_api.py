@@ -23,7 +23,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {
         "method": "GET",
         "path": "/api/v1/reeling/ledger",
-        "summary": "Inspect active epoch spec, commit counters, live accumulator, and weights",
+        "summary": "Inspect active epoch spec, commit counters, live accumulator, position verdicts, and weights",
     },
     {
         "method": "GET",

@@ -69,6 +69,17 @@ def run_fault_replay(seed: int = 7) -> dict[str, Any]:
         pipeline.close()
 
 
+def run_governance(seed: int = 11, count: int = 48) -> dict[str, Any]:
+    """Run adversarial position-governance probe with split/order invariance and cost checks."""
+    pipeline = CocoonReelingPipeline(db_path=":memory:")
+    try:
+        report = pipeline.run_governance_probe(seed=seed, count=count)
+        report["command"] = "governance"
+        return report
+    finally:
+        pipeline.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for demo, bench, fault-replay, and serve commands."""
     parser = argparse.ArgumentParser(
@@ -91,6 +102,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verify five-mode parity, lock conflict, rollback, and shard retraction",
     )
     p_fault.add_argument("--seed", type=int, default=7)
+
+    p_gov = sub.add_parser(
+        "governance",
+        aliases=["position-guard"],
+        help="Verify split/order-invariant position adjudication, jitter protection, and cost",
+    )
+    p_gov.add_argument("--seed", type=int, default=11)
+    p_gov.add_argument("--count", type=int, default=48)
 
     p_serve = sub.add_parser("serve", help="Start pure-stdlib ThreadingHTTPServer API")
     p_serve.add_argument("--host", default="127.0.0.1")
@@ -117,6 +136,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command in ("fault-replay", "fuzz"):
         result = run_fault_replay(seed=args.seed)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["all_passed"] else 1
+
+    if args.command in ("governance", "position-guard"):
+        result = run_governance(seed=args.seed, count=args.count)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["all_passed"] else 1
 

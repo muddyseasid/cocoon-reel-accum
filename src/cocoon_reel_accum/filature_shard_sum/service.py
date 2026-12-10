@@ -4,15 +4,24 @@ from __future__ import annotations
 
 from collections import deque
 from decimal import Decimal, localcontext
-from typing import Iterable
+from typing import Iterable, Mapping
 
-from cocoon_reel_accum.slub_outlier_guard.models import GuardedBatch
+from cocoon_reel_accum.slub_outlier_guard.models import (
+    GuardedBatch,
+    PositionEvidence,
+    PositionVerdict,
+    SlubGuardPolicy,
+)
+from cocoon_reel_accum.slub_outlier_guard.service import adjudicate_evidence
 
 from .models import (
     DECIMAL_PREC,
+    PositionTotals,
     ShardAccumulator,
     ShardContribution,
     ShardReductionReport,
+    merge_position_evidence,
+    merge_position_totals,
     quantize_decimal,
 )
 
@@ -56,9 +65,17 @@ class FilatureShardSumService:
         weights: tuple[float, float, float],
         shard_key: str | None = None,
     ) -> ShardContribution:
-        """Compute exact quantized per-sample gradients and sum them in fixed-precision Decimal."""
+        """Compute exact quantized per-sample gradients and sum them in fixed-precision Decimal.
+
+        Totals are kept per position (unscaled, i.e. before position-level
+        suppression).  Because every sample term is quantized to the fixed
+        quantum first and Decimal addition is exact at this magnitude, grouping
+        by position and re-summing the groups yields bit-identical totals to a
+        straight batch sum.  That is what lets governance be applied *after*
+        all evidence is known without breaking five-mode equivalence.
+        """
         if len(weights) != 3:
-            raise ValueError("weights must be a 3-tuple (w_tension, w_sericin, w_bias)")
+            raise ValueError("weights must be a tuple (w_tension, w_sericin, w_bias)")
         w0, w1, w2 = weights
         zero = quantize_decimal(Decimal("0"))
         mass = zero
@@ -66,6 +83,12 @@ class FilatureShardSumService:
         g1_sum = zero
         g2_sum = zero
         loss_sum = zero
+        pos_mass: dict[str, Decimal] = {}
+        pos_g0: dict[str, Decimal] = {}
+        pos_g1: dict[str, Decimal] = {}
+        pos_g2: dict[str, Decimal] = {}
+        pos_loss: dict[str, Decimal] = {}
+        pos_clean: dict[str, int] = {}
 
         with localcontext() as ctx:
             ctx.prec = DECIMAL_PREC
@@ -77,6 +100,7 @@ class FilatureShardSumService:
             for sample in batch.samples:
                 if not sample.active_mask or sample.is_outlier or sample.reliability_weight <= 0.0:
                     continue
+                pid = sample.position_id
                 x_t = Decimal(repr(float(sample.norm_tension)))
                 x_s = Decimal(repr(float(sample.norm_sericin)))
                 target = Decimal(repr(float(sample.denier_error)))
@@ -85,11 +109,36 @@ class FilatureShardSumService:
                 pred = d_w0 * x_t + d_w1 * x_s + d_w2
                 residual = pred - target
 
-                mass += quantize_decimal(rel_w)
-                g0_sum += quantize_decimal(rel_w * residual * x_t)
-                g1_sum += quantize_decimal(rel_w * residual * x_s)
-                g2_sum += quantize_decimal(rel_w * residual)
-                loss_sum += quantize_decimal(rel_w * half * residual * residual)
+                m = quantize_decimal(rel_w)
+                q0 = quantize_decimal(rel_w * residual * x_t)
+                q1 = quantize_decimal(rel_w * residual * x_s)
+                q2 = quantize_decimal(rel_w * residual)
+                ql = quantize_decimal(rel_w * half * residual * residual)
+
+                mass += m
+                g0_sum += q0
+                g1_sum += q1
+                g2_sum += q2
+                loss_sum += ql
+                pos_mass[pid] = pos_mass.get(pid, zero) + m
+                pos_g0[pid] = pos_g0.get(pid, zero) + q0
+                pos_g1[pid] = pos_g1.get(pid, zero) + q1
+                pos_g2[pid] = pos_g2.get(pid, zero) + q2
+                pos_loss[pid] = pos_loss.get(pid, zero) + ql
+                pos_clean[pid] = pos_clean.get(pid, 0) + 1
+
+        position_totals = tuple(
+            PositionTotals(
+                position_id=pid,
+                clean_count=pos_clean[pid],
+                weight_mass=quantize_decimal(pos_mass[pid]),
+                grad_tension=quantize_decimal(pos_g0[pid]),
+                grad_sericin=quantize_decimal(pos_g1[pid]),
+                grad_bias=quantize_decimal(pos_g2[pid]),
+                weighted_loss=quantize_decimal(pos_loss[pid]),
+            )
+            for pid in sorted(pos_mass)
+        )
 
         return ShardContribution(
             shard_key=shard_key or batch.batch_id,
@@ -103,6 +152,8 @@ class FilatureShardSumService:
             grad_bias=quantize_decimal(g2_sum),
             weighted_loss=quantize_decimal(loss_sum),
             slot_offsets=batch.slot_offsets,
+            position_totals=position_totals,
+            position_evidence=tuple(batch.position_evidence),
         )
 
     def add_contribution(
@@ -130,6 +181,8 @@ class FilatureShardSumService:
             grad_sericin=quantize_decimal(acc.grad_sericin + contrib.grad_sericin),
             grad_bias=quantize_decimal(acc.grad_bias + contrib.grad_bias),
             weighted_loss=quantize_decimal(acc.weighted_loss + contrib.weighted_loss),
+            position_totals=merge_position_totals(acc.position_totals, contrib.position_totals),
+            position_evidence=merge_position_evidence(acc.position_evidence, contrib.position_evidence),
         )
 
     def merge_accumulators(
@@ -154,6 +207,8 @@ class FilatureShardSumService:
             grad_sericin=quantize_decimal(left.grad_sericin + right.grad_sericin),
             grad_bias=quantize_decimal(left.grad_bias + right.grad_bias),
             weighted_loss=quantize_decimal(left.weighted_loss + right.weighted_loss),
+            position_totals=merge_position_totals(left.position_totals, right.position_totals),
+            position_evidence=merge_position_evidence(left.position_evidence, right.position_evidence),
         )
 
     def retract_contribution(
@@ -181,6 +236,76 @@ class FilatureShardSumService:
             grad_sericin=quantize_decimal(acc.grad_sericin - contrib.grad_sericin),
             grad_bias=quantize_decimal(acc.grad_bias - contrib.grad_bias),
             weighted_loss=quantize_decimal(acc.weighted_loss - contrib.weighted_loss),
+            position_totals=merge_position_totals(
+                acc.position_totals,
+                tuple(t.scaled(-1.0) for t in contrib.position_totals),
+            ),
+            position_evidence=merge_position_evidence(
+                acc.position_evidence,
+                tuple(_negated_evidence(e) for e in contrib.position_evidence),
+            ),
+        )
+
+    def adjudicate(self, acc: ShardAccumulator, policy: SlubGuardPolicy) -> tuple[PositionVerdict, ...]:
+        """Adjudicate every position from the accumulator's cumulative evidence."""
+        if acc.epoch_version != policy.epoch_version:
+            raise ValueError(
+                f"epoch mismatch: accumulator {acc.epoch_version} != policy {policy.epoch_version}"
+            )
+        return adjudicate_evidence(acc.position_evidence, policy)
+
+    def apply_position_governance(
+        self,
+        acc: ShardAccumulator,
+        policy: SlubGuardPolicy,
+        verdicts: tuple[PositionVerdict, ...] | None = None,
+    ) -> ShardAccumulator:
+        """Recompute governed totals by scaling each position by its suppression factor.
+
+        The result depends only on cumulative evidence and per-position exact
+        totals, never on how the stream was split, so single/micro/full/
+        shuffled/position-sharded submissions converge to identical weights.
+        """
+        if acc.epoch_version != policy.epoch_version:
+            raise ValueError(
+                f"epoch mismatch: accumulator {acc.epoch_version} != policy {policy.epoch_version}"
+            )
+        if verdicts is None:
+            verdicts = self.adjudicate(acc, policy)
+        factors: Mapping[str, float] = {v.position_id: v.suppression_factor for v in verdicts}
+
+        # Legacy ledgers written before position totals existed carry batch totals
+        # but no per-position breakdown; there is no safe way to apportion them, so
+        # preserve the ungoverned accumulator rather than silently zeroing it.
+        if not acc.position_totals and acc.weight_mass != 0:
+            return acc
+
+        mass = quantize_decimal(Decimal("0"))
+        g0 = quantize_decimal(Decimal("0"))
+        g1 = quantize_decimal(Decimal("0"))
+        g2 = quantize_decimal(Decimal("0"))
+        loss = quantize_decimal(Decimal("0"))
+        for totals in acc.position_totals:
+            scaled = totals.scaled(factors.get(totals.position_id, 1.0))
+            mass = quantize_decimal(mass + scaled.weight_mass)
+            g0 = quantize_decimal(g0 + scaled.grad_tension)
+            g1 = quantize_decimal(g1 + scaled.grad_sericin)
+            g2 = quantize_decimal(g2 + scaled.grad_bias)
+            loss = quantize_decimal(loss + scaled.weighted_loss)
+        return ShardAccumulator(
+            epoch_version=acc.epoch_version,
+            shard_count=acc.shard_count,
+            retracted_count=acc.retracted_count,
+            clean_count=acc.clean_count,
+            outlier_count=acc.outlier_count,
+            masked_count=acc.masked_count,
+            weight_mass=mass,
+            grad_tension=g0,
+            grad_sericin=g1,
+            grad_bias=g2,
+            weighted_loss=loss,
+            position_totals=acc.position_totals,
+            position_evidence=acc.position_evidence,
         )
 
     def reduce_all(
@@ -231,3 +356,18 @@ class FilatureShardSumService:
             right_clean_count=right.clean_count,
             snapshot_seq=snapshot_seq,
         )
+
+
+def _negated_evidence(evidence: PositionEvidence) -> PositionEvidence:
+    """Return an additive inverse of evidence counts for exact shard retraction."""
+    return PositionEvidence(
+        position_id=evidence.position_id,
+        active_count=-evidence.active_count,
+        clean_count=-evidence.clean_count,
+        slub_outlier_count=-evidence.slub_outlier_count,
+        tension_outlier_count=-evidence.tension_outlier_count,
+        shard_quarantined_count=-evidence.shard_quarantined_count,
+        masked_count=-evidence.masked_count,
+        broken_count=-evidence.broken_count,
+        missing_count=-evidence.missing_count,
+    )
